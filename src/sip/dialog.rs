@@ -37,6 +37,69 @@ pub(crate) fn extract_uri(header_val: &str) -> String {
     header_val.to_string()
 }
 
+struct RouteHop {
+    value: String,
+    secure: bool,
+}
+
+// Track the actual name-addr URI while splitting. Quoted display names may
+// contain commas and angle brackets, and URIs may themselves contain commas.
+fn split_route_values(value: &str) -> Option<Vec<RouteHop>> {
+    let mut routes = Vec::new();
+    let mut start = 0;
+    let mut uri_start = None;
+    let mut uri = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in value
+        .char_indices()
+        .chain(std::iter::once((value.len(), ',')))
+    {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' if uri_start.is_none() => quoted = !quoted,
+            _ if quoted => continue,
+            '<' if uri_start.is_none() && uri.is_none() => uri_start = Some(index + 1),
+            '>' => uri = Some(&value[uri_start.take()?..index]),
+            '<' | '"' => return None,
+            ',' if uri_start.is_none() => {
+                let hop = value[start..index].trim();
+                if hop.is_empty() {
+                    return None;
+                }
+                let target = uri.take().unwrap_or(hop);
+                routes.push(RouteHop {
+                    value: hop.to_owned(),
+                    secure: target
+                        .get(..5)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("sips:")),
+                });
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    (!quoted && uri_start.is_none()).then_some(routes)
+}
+
+fn record_route_set(message: &Message) -> Option<Vec<RouteHop>> {
+    let mut routes = Vec::new();
+    for value in message.header_values("Record-Route") {
+        routes.extend(split_route_values(value)?);
+    }
+    Some(routes)
+}
+
+pub(crate) fn routes_are_sips(message: &Message, header: &str) -> bool {
+    message.header_values(header).into_iter().all(|value| {
+        split_route_values(value).is_some_and(|hops| hops.iter().all(|hop| hop.secure))
+    })
+}
+
 /// Builds a SIP response echoing the Via, From, To, Call-ID, CSeq from a request.
 pub(crate) fn build_sip_response(req: &Message, code: u16, reason: &str) -> Message {
     let mut resp = Message::new_response(code, reason);
@@ -64,7 +127,7 @@ pub struct SipDialogUAC {
     from_hdr: String,
     to_hdr: String,
     remote_target: String,
-    route_set: Vec<String>,
+    route_set: Option<Vec<RouteHop>>,
     cseq: AtomicU32,
     invite: Message,
     response: Mutex<Option<Message>>,
@@ -90,8 +153,8 @@ impl SipDialogUAC {
         self.invite.request_uri.starts_with("sips:")
             && self
                 .route_set
-                .iter()
-                .any(|route| !extract_uri(route).starts_with("sips:"))
+                .as_ref()
+                .is_none_or(|routes| routes.iter().any(|hop| !hop.secure))
     }
 
     /// Creates a UAC dialog from the sent INVITE and the 200 OK response.
@@ -101,12 +164,10 @@ impl SipDialogUAC {
         let to_hdr = response.header("To").to_string();
         let remote_target = extract_uri(response.header("Contact"));
 
-        let mut route_set: Vec<String> = response
-            .header_values("Record-Route")
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        route_set.reverse();
+        let mut route_set = record_route_set(&response);
+        if let Some(routes) = &mut route_set {
+            routes.reverse();
+        }
 
         let (cseq_num, _) = invite.cseq();
 
@@ -155,11 +216,9 @@ impl SipDialogUAC {
         );
         req.set_header("Max-Forwards", "70");
         req.set_header("User-Agent", self.client.user_agent());
-        for route in &self.route_set {
-            if !(self.invite.request_uri.starts_with("sips:")
-                && !extract_uri(route).starts_with("sips:"))
-            {
-                req.add_header("Route", route);
+        for hop in self.route_set.iter().flatten() {
+            if hop.secure || !(self.invite.request_uri.starts_with("sips:")) {
+                req.add_header("Route", &hop.value);
             }
         }
         req
@@ -270,7 +329,7 @@ pub struct SipDialogUAS {
     from_hdr: String,
     to_hdr: String,
     remote_target: String,
-    route_set: Vec<String>,
+    route_set: Option<Vec<RouteHop>>,
     cseq: AtomicU32,
     invite: Message,
     remote_addr: SocketAddr,
@@ -293,11 +352,7 @@ impl SipDialogUAS {
         let local_tag = generate_branch()[..15].to_string();
         let remote_target = extract_uri(invite.header("Contact"));
 
-        let route_set: Vec<String> = invite
-            .header_values("Record-Route")
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let route_set = record_route_set(&invite);
 
         let (cseq_num, _) = invite.cseq();
 
@@ -361,8 +416,10 @@ impl SipDialogUAS {
         );
         req.set_header("Max-Forwards", "70");
         req.set_header("User-Agent", self.client.user_agent());
-        for route in &self.route_set {
-            req.add_header("Route", route);
+        for hop in self.route_set.iter().flatten() {
+            if hop.secure || !(self.client.uri_scheme() == "sips") {
+                req.add_header("Route", &hop.value);
+            }
         }
         req
     }
@@ -579,6 +636,38 @@ mod tests {
         dlg.client.close();
     }
 
+    #[test]
+    fn sips_uac_checks_every_route_in_one_record_route_header() {
+        let client = test_client();
+        let mut invite = sample_invite();
+        invite.request_uri = "sips:1002@pbx.local".into();
+        let mut response = sample_200ok();
+        response.set_header("Contact", "<sips:1002@pbx.local>");
+        response.set_header("Record-Route", "<sips:proxy1;lr>, <sip:proxy2;lr>");
+        let dlg = SipDialogUAC::new(client, invite, response);
+        assert!(dlg.has_insecure_route());
+        let bye = dlg.build_request("BYE");
+        assert_eq!(bye.header_values("Route"), vec!["<sips:proxy1;lr>"]);
+        dlg.client.close();
+    }
+
+    #[test]
+    fn route_splitter_preserves_quoted_commas_and_rejects_empty_hops() {
+        assert_eq!(
+            split_route_values("\"Edge, West\" <sips:proxy1;lr>, <sips:proxy2;lr>")
+                .unwrap()
+                .into_iter()
+                .map(|hop| hop.value)
+                .collect::<Vec<_>>(),
+            vec!["\"Edge, West\" <sips:proxy1;lr>", "<sips:proxy2;lr>"]
+        );
+        let mut response = sample_200ok();
+        response.set_header("Record-Route", r#""<sips:display>" <sip:proxy;lr>"#);
+        assert!(!routes_are_sips(&response, "Record-Route"));
+        response.set_header("Record-Route", "<sips:proxy1;lr>,");
+        assert!(!routes_are_sips(&response, "Record-Route"));
+    }
+
     // --- UAS Dialog tests ---
 
     #[test]
@@ -587,6 +676,32 @@ mod tests {
         let addr: SocketAddr = "10.0.0.1:5060".parse().unwrap();
         let dlg = SipDialogUAS::new(client, sample_invite(), addr);
         assert_eq!(dlg.call_id(), "test-call-id-123");
+        dlg.client.close();
+    }
+
+    #[test]
+    fn sips_uas_does_not_forward_insecure_record_route_hop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = ClientConfig {
+            local_addr: "127.0.0.1:0".into(),
+            server_addr: listener.local_addr().unwrap(),
+            username: "1002".into(),
+            domain: "localhost".into(),
+            transport: "tls".into(),
+            tls_config: Some(super::super::conn::TlsConfig::default()),
+            ..Default::default()
+        };
+        cfg.password = "test".into();
+        let client = Arc::new(Client::new(cfg).unwrap());
+        let mut invite = sample_invite();
+        invite.request_uri = "sips:1002@pbx.local".into();
+        invite.set_header("Contact", "<sips:1001@pbx.local>");
+        invite.set_header("Record-Route", "<sips:proxy1;lr>, <sip:proxy2;lr>");
+        assert!(!routes_are_sips(&invite, "Record-Route"));
+        let addr: SocketAddr = "10.0.0.1:5060".parse().unwrap();
+        let dlg = SipDialogUAS::new(client, invite, addr);
+        let bye = dlg.build_request("BYE");
+        assert_eq!(bye.header_values("Route"), vec!["<sips:proxy1;lr>"]);
         dlg.client.close();
     }
 

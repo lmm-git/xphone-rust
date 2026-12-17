@@ -1233,18 +1233,21 @@ impl Call {
     ///   remote.
     /// - `SipInfo` — SIP INFO with `application/dtmf-relay` body (RFC 2976).
     /// - `Both` — sends via RFC 4733 (when PT 101 was negotiated) **and** SIP
-    ///   INFO, in that order. Maximally compatible: if a middlebox strips one
+    ///   INFO. The media thread sends queued digits asynchronously. If a middlebox strips one
     ///   transport the other usually survives.
     pub fn send_dtmf(&self, digit: &str) -> Result<()> {
-        let (rtp_socket, remote_ip, remote_port, dtmf_mode, te_negotiated) = {
+        let (dtmf_writer, srtp_enabled, dtmf_mode, te_negotiated) = {
             let inner = self.inner.lock();
             if inner.state != CallState::Active {
                 return Err(Error::InvalidState);
             }
             (
-                inner.rtp_socket.clone(),
-                inner.remote_ip.clone(),
-                inner.remote_port,
+                inner
+                    .media_streams
+                    .first()
+                    .filter(|stream| !inner.srtp_enabled || stream.srtp_protected)
+                    .and_then(|stream| stream.dtmf_writer.clone()),
+                inner.srtp_enabled,
                 inner.dtmf_mode,
                 inner.telephone_event_negotiated,
             )
@@ -1260,16 +1263,14 @@ impl Call {
                 if !te_negotiated {
                     return Err(Error::DtmfNotNegotiated);
                 }
-                Self::send_rfc4733_dtmf(digit, &rtp_socket, &remote_ip, remote_port)?;
+                Self::send_rfc4733_dtmf(digit, &dtmf_writer, srtp_enabled)?;
             }
             crate::config::DtmfMode::Both => {
                 if te_negotiated {
                     // Swallow RTP send errors so SIP INFO still fires — the
                     // whole point of `Both` is that one transport surviving
                     // masks the other failing.
-                    if let Err(e) =
-                        Self::send_rfc4733_dtmf(digit, &rtp_socket, &remote_ip, remote_port)
-                    {
+                    if let Err(e) = Self::send_rfc4733_dtmf(digit, &dtmf_writer, srtp_enabled) {
                         tracing::warn!(
                             "RFC 4733 DTMF failed in Both mode: {}; SIP INFO will still fire",
                             e
@@ -1284,21 +1285,17 @@ impl Call {
 
     fn send_rfc4733_dtmf(
         digit: &str,
-        rtp_socket: &Option<Arc<UdpSocket>>,
-        remote_ip: &str,
-        remote_port: i32,
+        dtmf_writer: &Option<crossbeam_channel::Sender<String>>,
+        srtp_enabled: bool,
     ) -> Result<()> {
-        let pkts = dtmf::encode_dtmf(digit, 0, 0, 0)?;
-        if let Some(sock) = rtp_socket {
-            if !remote_ip.is_empty() && remote_port > 0 {
-                if let Ok(addr) =
-                    format!("{}:{}", remote_ip, remote_port).parse::<std::net::SocketAddr>()
-                {
-                    for pkt in &pkts {
-                        let _ = sock.send_to(&pkt.to_bytes(), addr);
-                    }
-                }
-            }
+        if let Some(writer) = dtmf_writer {
+            writer
+                .try_send(digit.to_string())
+                .map_err(|e| Error::Other(format!("RFC 4733 DTMF send failed: {e}")))?;
+        } else if srtp_enabled {
+            return Err(Error::Other(
+                "SRTP media pipeline unavailable for RFC 4733 DTMF".into(),
+            ));
         }
         Ok(())
     }
@@ -3231,6 +3228,73 @@ mod tests {
         call.set_remote_sdp(remote_sdp);
         call.send_dtmf("1").unwrap();
         assert_eq!(dlg.info_dtmf_sent().len(), 1);
+    }
+
+    #[test]
+    fn srtp_rfc4733_dtmf_is_protected_on_wire() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (_, local_key) = crate::srtp::generate_keying_material().unwrap();
+        let (_, remote_key) = crate::srtp::generate_keying_material().unwrap();
+        let offer = sdp::build_offer_srtp(
+            "127.0.0.1",
+            receiver.local_addr().unwrap().port() as i32,
+            &[0, PT_TELEPHONE_EVENT],
+            sdp::DIR_SEND_RECV,
+            &remote_key,
+        );
+        let call = Call::new_inbound(mock_dlg());
+        call.set_dtmf_mode(crate::config::DtmfMode::Rfc4733);
+        call.set_local_media("127.0.0.1", sender.local_addr().unwrap().port() as i32);
+        call.set_rtp_socket(sender);
+        call.set_srtp(&local_key);
+        call.set_remote_sdp(&offer);
+        call.accept().unwrap();
+        let mut decryptor = SrtpContext::from_sdes_inline(&format!("inline:{local_key}")).unwrap();
+        let mut buf = [0u8; 256];
+        let pcm = call.pcm_writer().unwrap();
+        pcm.send(vec![0; 160]).unwrap();
+        let (len, _) = receiver.recv_from(&mut buf).unwrap();
+        let audio = RtpPacket::parse(&decryptor.unprotect(&buf[..len]).unwrap()).unwrap();
+        call.send_dtmf("5").unwrap();
+        for expected_seq in 1..=3 {
+            let (len, _) = receiver.recv_from(&mut buf).unwrap();
+            assert!(len > 16, "telephone-event packet must include an SRTP tag");
+            let raw = decryptor.unprotect(&buf[..len]).unwrap();
+            let packet = RtpPacket::parse(&raw).unwrap();
+            assert_eq!(packet.header.payload_type, PT_TELEPHONE_EVENT as u8);
+            assert_eq!(packet.header.sequence_number, expected_seq);
+            assert_eq!(packet.header.ssrc, audio.header.ssrc);
+            assert_eq!(dtmf::decode_dtmf(&packet.payload).unwrap().digit, "5");
+        }
+        pcm.send(vec![0; 160]).unwrap();
+        let (len, _) = receiver.recv_from(&mut buf).unwrap();
+        let next = RtpPacket::parse(&decryptor.unprotect(&buf[..len]).unwrap()).unwrap();
+        assert_eq!(next.header.sequence_number, 4);
+        assert_eq!(next.header.ssrc, audio.header.ssrc);
+        call.end().unwrap();
+    }
+
+    #[test]
+    fn srtp_rfc4733_dtmf_fails_when_media_pipeline_is_unavailable() {
+        let (_, local_key) = crate::srtp::generate_keying_material().unwrap();
+        let (_, remote_key) = crate::srtp::generate_keying_material().unwrap();
+        let offer = sdp::build_offer_srtp(
+            "127.0.0.1",
+            4000,
+            &[0, PT_TELEPHONE_EVENT],
+            sdp::DIR_SEND_RECV,
+            &remote_key,
+        );
+        let call = Call::new_inbound(mock_dlg());
+        call.set_srtp(&local_key);
+        call.set_remote_sdp(&offer);
+        call.accept().unwrap();
+        assert!(call.inner.lock().media_streams.is_empty());
+        assert!(call.send_dtmf("5").is_err());
     }
 
     #[test]

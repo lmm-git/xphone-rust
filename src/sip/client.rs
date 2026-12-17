@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use super::auth::{self, Credentials};
 use super::conn::{self, SipConnection, TlsConfig};
-use super::dialog::extract_uri;
+use super::dialog::{extract_uri, routes_are_sips};
 use super::message::Message;
 use super::transaction::{self, TransactionManager};
 use crate::config::DialCancellation;
@@ -101,9 +101,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// TLS-configured accounts use SIPS URIs so proxies retain TLS on later hops.
+    /// TLS connections use SIPS URIs so proxies retain TLS on later hops.
     pub(crate) fn uri_scheme(&self) -> &'static str {
-        if self.cfg.transport.eq_ignore_ascii_case("tls") {
+        if self.via_transport == "TLS" {
             "sips"
         } else {
             "sip"
@@ -121,6 +121,29 @@ impl Client {
         } else {
             Err(Error::Other("SIP target must be a SIP URI".into()))
         }
+    }
+
+    // Check the final request, including caller-supplied Route headers and
+    // requests passed directly to the public dialog methods.
+    fn send_checked(
+        &self,
+        req: &mut Message,
+        dest: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Message> {
+        let sips = req
+            .request_uri
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("sips:"));
+        if sips && self.uri_scheme() != "sips" {
+            return Err(Error::Other("SIPS target requires TLS transport".into()));
+        }
+        if self.uri_scheme() == "sips" && (!sips || !routes_are_sips(req, "Route")) {
+            return Err(Error::Other(
+                "SIPS request requires a secure target and route set".into(),
+            ));
+        }
+        self.tm.send(req, dest, timeout)
     }
 
     /// Creates a new SIP client, binding or connecting based on transport.
@@ -270,7 +293,7 @@ impl Client {
 
         let dest = self.outbound_dest();
         debug!(method = "REGISTER", uri = %request_uri, dest = %dest, "SIP >>> sending");
-        let resp = self.tm.send(&mut req, dest, timeout)?;
+        let resp = self.send_checked(&mut req, dest, timeout)?;
         debug!(method = "REGISTER", status = resp.status_code, reason = %resp.reason, "SIP <<< response");
         let branch = req.via_branch().to_string();
 
@@ -292,7 +315,7 @@ impl Client {
             extra.insert("Authorization".to_string(), auth_val);
             let mut retry = self.build_request("REGISTER", &request_uri, Some(&extra));
             debug!(method = "REGISTER", "SIP >>> re-sending with auth");
-            let resp = self.tm.send(&mut retry, dest, timeout)?;
+            let resp = self.send_checked(&mut retry, dest, timeout)?;
             info!(method = "REGISTER", status = resp.status_code, reason = %resp.reason, "SIP <<< auth response");
             let retry_branch = retry.via_branch().to_string();
             self.tm.remove_tx(&retry_branch);
@@ -316,7 +339,7 @@ impl Client {
 
         let dest = self.outbound_dest();
         info!("SIP >>> REGISTER Expires=0 (unregister)");
-        let resp = self.tm.send(&mut req, dest, timeout)?;
+        let resp = self.send_checked(&mut req, dest, timeout)?;
         let branch = req.via_branch().to_string();
 
         // Handle 401 auth challenge.
@@ -337,7 +360,7 @@ impl Client {
             extra2.insert("Authorization".to_string(), auth_val);
             extra2.insert("Expires".to_string(), "0".to_string());
             let mut retry = self.build_request("REGISTER", &request_uri, Some(&extra2));
-            let resp = self.tm.send(&mut retry, dest, timeout)?;
+            let resp = self.send_checked(&mut retry, dest, timeout)?;
             info!(status = resp.status_code, "SIP <<< unregister response");
             let retry_branch = retry.via_branch().to_string();
             self.tm.remove_tx(&retry_branch);
@@ -493,16 +516,13 @@ impl Client {
         if *self.closed.lock() {
             return Err(Error::Other("sip: client closed".into()));
         }
-        if target_uri.starts_with("sips:") && self.uri_scheme() != "sips" {
-            return Err(Error::Other("SIPS target requires TLS transport".into()));
-        }
 
         let mut req = self.build_invite_request(target_uri, sdp, extra_headers);
 
         // Route to outbound proxy if configured, otherwise to registrar.
         let dest = self.outbound_dest();
         info!(method = "INVITE", target = %target_uri, server = %dest, "SIP >>> sending");
-        let resp = self.tm.send(&mut req, dest, timeout)?;
+        let resp = self.send_checked(&mut req, dest, timeout)?;
         debug!(method = "INVITE", status = resp.status_code, reason = %resp.reason, "SIP <<< response");
         let branch = req.via_branch().to_string();
 
@@ -547,7 +567,7 @@ impl Client {
             auth_extra.insert(auth_resp_hdr.to_string(), auth_val);
             let mut retry = self.build_invite_request(target_uri, sdp, Some(&auth_extra));
             debug!(method = "INVITE", "SIP >>> re-sending with auth");
-            let resp = self.tm.send(&mut retry, dest, timeout)?;
+            let resp = self.send_checked(&mut retry, dest, timeout)?;
             debug!(method = "INVITE", status = resp.status_code, reason = %resp.reason, "SIP <<< auth response");
             let branch = retry.via_branch().to_string();
             (resp, branch, retry)
@@ -675,7 +695,7 @@ impl Client {
 
         let dest = self.outbound_dest();
         debug!(method = "SUBSCRIBE", uri = %subscribe_uri, dest = %dest, "SIP >>> sending");
-        let resp = self.tm.send(&mut req, dest, timeout)?;
+        let resp = self.send_checked(&mut req, dest, timeout)?;
         debug!(method = "SUBSCRIBE", status = resp.status_code, reason = %resp.reason, "SIP <<< response");
         let branch = req.via_branch().to_string();
 
@@ -703,7 +723,7 @@ impl Client {
             let mut retry = self.build_request("SUBSCRIBE", subscribe_uri, Some(&extra));
             retry.set_header("To", &format!("<{}>", subscribe_uri));
             debug!(method = "SUBSCRIBE", "SIP >>> re-sending with auth");
-            let resp = self.tm.send(&mut retry, dest, timeout)?;
+            let resp = self.send_checked(&mut retry, dest, timeout)?;
             info!(method = "SUBSCRIBE", status = resp.status_code, reason = %resp.reason, "SIP <<< auth response");
             let retry_branch = retry.via_branch().to_string();
             self.tm.remove_tx(&retry_branch);
@@ -736,7 +756,7 @@ impl Client {
 
         let dest = self.outbound_dest();
         debug!(method = "MESSAGE", uri = %target_uri, dest = %dest, "SIP >>> sending");
-        let resp = self.tm.send(&mut req, dest, timeout)?;
+        let resp = self.send_checked(&mut req, dest, timeout)?;
         debug!(method = "MESSAGE", status = resp.status_code, reason = %resp.reason, "SIP <<< response");
         let branch = req.via_branch().to_string();
 
@@ -765,7 +785,7 @@ impl Client {
             retry.set_header("To", &format!("<{}>", target_uri));
             retry.body = body.to_vec();
             debug!(method = "MESSAGE", "SIP >>> re-sending with auth");
-            let resp = self.tm.send(&mut retry, dest, timeout)?;
+            let resp = self.send_checked(&mut retry, dest, timeout)?;
             info!(method = "MESSAGE", status = resp.status_code, reason = %resp.reason, "SIP <<< auth response");
             let retry_branch = retry.via_branch().to_string();
             self.tm.remove_tx(&retry_branch);
@@ -782,7 +802,7 @@ impl Client {
             return Err(Error::Other("sip: client closed".into()));
         }
         debug!(method = %req.method, "SIP >>> in-dialog request");
-        let mut result = self.tm.send(req, self.outbound_dest(), timeout);
+        let mut result = self.send_checked(req, self.outbound_dest(), timeout);
         let branch = req.via_branch();
         while result
             .as_ref()
@@ -805,7 +825,7 @@ impl Client {
         debug!(method = "re-INVITE", "SIP >>> in-dialog re-INVITE");
         let invite_clone = req.clone();
         let dest = self.outbound_dest();
-        let resp = self.tm.send(req, dest, timeout)?;
+        let resp = self.send_checked(req, dest, timeout)?;
         let branch = req.via_branch().to_string();
 
         // Consume provisional responses.
@@ -1006,6 +1026,29 @@ mod tests {
         let client = Client::new(test_config(5060)).unwrap();
         assert!(client.local_addr().port() > 0);
         assert_eq!(client.via_transport(), "UDP");
+        client.close();
+    }
+
+    #[test]
+    fn uppercase_tls_does_not_create_plaintext_client() {
+        let mut cfg = test_config(5061);
+        cfg.transport = "TLS".into();
+        // Missing TLS configuration must fail before any UDP socket is opened.
+        assert!(Client::new(cfg.clone()).is_err());
+        cfg.transport = "unknown".into();
+        assert!(Client::new(cfg).is_err());
+    }
+
+    #[test]
+    fn uppercase_tls_client_uses_tls_connection_and_sips_uris() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = test_config(listener.local_addr().unwrap().port());
+        cfg.transport = "TLS".into();
+        cfg.domain = "localhost".into();
+        cfg.tls_config = Some(TlsConfig::default());
+        let client = Client::new(cfg).unwrap();
+        assert_eq!(client.via_transport(), "TLS");
+        assert_eq!(client.uri_scheme(), "sips");
         client.close();
     }
 

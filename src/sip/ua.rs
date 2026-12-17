@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tracing::{debug, info, trace, warn};
 
 use super::client::{Client, ClientConfig};
-use super::dialog::{build_sip_response, extract_uri, SipDialogUAC, SipDialogUAS};
+use super::dialog::{build_sip_response, extract_uri, routes_are_sips, SipDialogUAC, SipDialogUAS};
 use super::message::Message;
 use crate::config::Config;
 use crate::dialog::Dialog;
@@ -185,7 +185,8 @@ fn handle_invite(
 ) {
     if client.uri_scheme() == "sips"
         && (!msg.request_uri.starts_with("sips:")
-            || !extract_uri(msg.header("Contact")).starts_with("sips:"))
+            || !extract_uri(msg.header("Contact")).starts_with("sips:")
+            || !routes_are_sips(msg, "Record-Route"))
     {
         let resp = build_sip_response(msg, 488, "Not Acceptable Here");
         let _ = client.send_raw_to(&resp.to_bytes(), from_addr);

@@ -195,6 +195,9 @@ pub struct MediaStream {
     pub channels: Arc<MediaChannels>,
     /// Per-stream mute flag. When true, outbound packets are suppressed.
     pub muted: Arc<AtomicBool>,
+    /// Whether outbound RTP uses the stream's SRTP context.
+    pub(crate) srtp_protected: bool,
+    pub(crate) dtmf_writer: Option<crossbeam_channel::Sender<String>>,
 }
 
 impl MediaStream {
@@ -372,6 +375,7 @@ pub fn start_media(
     // Move SRTP contexts into Mutex for thread safety.
     let srtp_in = config.srtp_inbound.map(|ctx| Arc::new(Mutex::new(ctx)));
     let srtp_out = config.srtp_outbound.map(|ctx| Arc::new(Mutex::new(ctx)));
+    let srtp_protected = srtp_out.is_some();
 
     // RTCP socket and remote address.
     let rtcp_socket = config.rtcp_socket;
@@ -490,6 +494,7 @@ pub fn start_media(
         })
     });
 
+    let (dtmf_writer, dtmf_rx) = bounded::<String>(CHANNEL_CAPACITY);
     let transport_for_thread = transport.clone();
     let srtp_out_for_thread = srtp_out;
     let rtcp_socket_for_thread = rtcp_socket;
@@ -623,6 +628,29 @@ pub fn start_media(
                     }
                 },
 
+                recv(dtmf_rx) -> msg => {
+                    let digit = match msg {
+                        Ok(digit) => digit,
+                        Err(_) => return,
+                    };
+                    match dtmf::encode_dtmf(&digit, out_timestamp, out_seq, out_ssrc) {
+                        Ok(pkts) => {
+                            for pkt in pkts {
+                                out_seq = out_seq.wrapping_add(1);
+                                rtcp_stats.record_rtp_sent(pkt.payload.len(), pkt.header.timestamp);
+                                if let Some(ref sent) = channels.sent_rtp {
+                                    send_drop_oldest(&sent.tx, &sent.rx, clone_packet(&pkt));
+                                }
+                                if let Some(ref tr) = transport_for_thread {
+                                    send_rtp_to_transport(pkt.to_bytes(), &srtp_out_for_thread, tr, turn_relay);
+                                }
+                            }
+                            out_timestamp = out_timestamp.wrapping_add(320);
+                        }
+                        Err(e) => warn!(error = %e, "media: DTMF encoding failed"),
+                    }
+                },
+
                 recv(channels.pcm_writer.rx) -> msg => {
                     let pcm_frame = match msg {
                         Ok(f) => f,
@@ -728,6 +756,8 @@ pub fn start_media(
         handle,
         channels,
         muted,
+        srtp_protected,
+        dtmf_writer: Some(dtmf_writer),
     }
 }
 
@@ -857,6 +887,7 @@ pub fn start_video_media(
 
     let srtp_in = config.srtp_inbound.map(|ctx| Arc::new(Mutex::new(ctx)));
     let srtp_out = config.srtp_outbound.map(|ctx| Arc::new(Mutex::new(ctx)));
+    let srtp_protected = srtp_out.is_some();
     let rtcp_socket = config.rtcp_socket;
     let rtcp_remote_addr = config.rtcp_remote_addr;
 
@@ -1076,6 +1107,8 @@ pub fn start_video_media(
         handle,
         channels,
         muted,
+        srtp_protected,
+        dtmf_writer: None,
     }
 }
 

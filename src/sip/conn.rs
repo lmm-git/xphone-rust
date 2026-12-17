@@ -10,10 +10,12 @@ const MAX_SIP_MESSAGE_SIZE: usize = 65535;
 
 /// Returns the SIP Via transport tag for a given protocol string.
 pub fn via_transport(protocol: &str) -> &'static str {
-    match protocol {
-        "tcp" => "TCP",
-        "tls" => "TLS",
-        _ => "UDP",
+    if protocol.eq_ignore_ascii_case("tcp") {
+        "TCP"
+    } else if protocol.eq_ignore_ascii_case("tls") {
+        "TLS"
+    } else {
+        "UDP"
     }
 }
 
@@ -225,8 +227,16 @@ impl SipConnection for TlsConn {
 }
 
 fn build_rustls_config(tls_config: &TlsConfig) -> io::Result<rustls::ClientConfig> {
+    // Applications may install a provider. With both rustls backends enabled,
+    // rustls cannot automatically select a default for standalone clients.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if tls_config.insecure_skip_verify {
-        let config = rustls::ClientConfig::builder()
+        let config = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
             .with_no_client_auth();
@@ -234,7 +244,7 @@ fn build_rustls_config(tls_config: &TlsConfig) -> io::Result<rustls::ClientConfi
     } else {
         let root_store =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
+        let config = builder
             .with_root_certificates(root_store)
             .with_no_client_auth();
         Ok(config)
@@ -405,26 +415,25 @@ pub fn connect(
     tls_config: Option<&TlsConfig>,
     timeout: Duration,
 ) -> io::Result<Box<dyn SipConnection>> {
-    match transport {
-        "tcp" => {
-            let conn = TcpConn::connect(server_addr, timeout)?;
-            Ok(Box::new(conn))
-        }
-        "tls" => {
-            let cfg = tls_config.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TLS transport requires TlsConfig",
-                )
-            })?;
-            let conn = TlsConn::connect(server_addr, domain, cfg, timeout)?;
-            Ok(Box::new(conn))
-        }
-        _ => {
-            // UDP (default)
-            let conn = UdpConn::bind(local_addr)?;
-            Ok(Box::new(conn))
-        }
+    if transport.eq_ignore_ascii_case("tcp") {
+        let conn = TcpConn::connect(server_addr, timeout)?;
+        Ok(Box::new(conn))
+    } else if transport.eq_ignore_ascii_case("tls") {
+        let cfg = tls_config.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS transport requires TlsConfig",
+            )
+        })?;
+        let conn = TlsConn::connect(server_addr, domain, cfg, timeout)?;
+        Ok(Box::new(conn))
+    } else if transport.eq_ignore_ascii_case("udp") {
+        Ok(Box::new(UdpConn::bind(local_addr)?))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported SIP transport",
+        ))
     }
 }
 
@@ -497,8 +506,26 @@ mod tests {
     fn via_transport_names() {
         assert_eq!(via_transport("udp"), "UDP");
         assert_eq!(via_transport("tcp"), "TCP");
+        assert_eq!(via_transport("TCP"), "TCP");
         assert_eq!(via_transport("tls"), "TLS");
+        assert_eq!(via_transport("TLS"), "TLS");
         assert_eq!(via_transport("other"), "UDP");
+    }
+
+    #[test]
+    fn uppercase_tls_requires_tls_configuration() {
+        let server_addr = "127.0.0.1:5061".parse().unwrap();
+        let error = connect(
+            "TLS",
+            server_addr,
+            "127.0.0.1:0",
+            "localhost",
+            None,
+            Duration::from_secs(1),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
